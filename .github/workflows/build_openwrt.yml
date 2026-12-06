@@ -207,6 +207,13 @@ jobs:
         env:
           # 可选：仓库 secret，设置后网页需要输入该密码
           MENUCONFIG_PASS: ${{ secrets.MENUCONFIG_PASS }}
+          # 可选：命名隧道 token + 已绑定到该隧道的公网主机名。
+          # 两个都配置时直接走命名隧道，不调用 Quick Tunnel 申请接口（无 429）；
+          # Dashboard 里把该隧道的 Public Hostname 指向 http://localhost:7681 即可。
+          # 建议为该工作流单独建一条隧道：多 run 共用同一 token 会被 Cloudflare 负载均衡
+          # 到不同 runner，且任一 run 结束时的 pkill 会清掉本机所有 cloudflared。
+          CF_TUNNEL_TOKEN: ${{ secrets.CF_TUNNEL_TOKEN || secrets.TUNNEL_TOKEN }}
+          MENUCONFIG_HOST: ${{ secrets.MENUCONFIG_HOST }}
         run: |
           set -euo pipefail
 
@@ -281,19 +288,88 @@ jobs:
           fi
 
           # 6️⃣ 启动 cloudflared 打洞（setsid 脱离进程组，步骤结束后仍存活）
-          setsid ./cloudflared tunnel --url "http://127.0.0.1:${TTYD_PORT}" \
-            --logfile cf.log --loglevel info --no-autoupdate >/dev/null 2>&1 &
-
-          # 7️⃣ 轮询 cloudflared 日志提取公网 URL（最多等 60 秒）
+          #    日志分两路，缺一不可：
+          #      cf.log        —— sc.log 的 Info 日志（disclaimer / 隧道 URL 表格 / 连接注册）
+          #      cf-stdout.log —— 进程 stdout/stderr。2026-12 实测：快速隧道申请失败
+          #                        （api.trycloudflare.com 返回 429 / 超时）时，错误只走
+          #                        stderr；原来丢到 /dev/null 后日志里只剩 disclaimer。
+          #
+          #    两种申请方式（优先 A）：
+          #      A) 命名隧道：配置了 CF_TUNNEL_TOKEN（或 TUNNEL_TOKEN）+ MENUCONFIG_HOST，
+          #         直接 run，不调用 Quick Tunnel 申请接口 → 彻底避开 429，地址固定。
+          #         Dashboard 侧把该隧道的 Public Hostname 指向 http://localhost:7681。
+          #      B) 快速隧道：未配置上述 secret 时，POST api.trycloudflare.com/tunnel 申请，
+          #         做指数退避重试。Cloudflare 社区 2026-12-05 报告 GitHub Actions 上
+          #         15~25% 概率触发 429；另有实测 Retry-After 可达约 2900 秒，
+          #         所以短退避未必够用，长期方案请配置 A。
+          : > cf.log
+          : > cf-stdout.log
           URL=""
-          for _ in $(seq 1 30); do
-            URL="$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' cf.log | head -n1 || true)"
-            [ -n "$URL" ] && break
-            sleep 2
-          done
+          if [ -n "${CF_TUNNEL_TOKEN:-}" ] && [ -z "${MENUCONFIG_HOST:-}" ]; then
+            echo "::warning::已配置隧道 token 但缺少 MENUCONFIG_HOST，退回快速隧道（仍可能遇到 429）"
+          fi
+          if [ -n "${CF_TUNNEL_TOKEN:-}" ] && [ -n "${MENUCONFIG_HOST:-}" ]; then
+            echo "✅ 使用命名隧道（secrets 已配置），跳过 Quick Tunnel 申请"
+            HOST="${MENUCONFIG_HOST#https://}"
+            HOST="${HOST%/}"
+            URL="https://${HOST}"
+            TUNNEL_TOKEN="$CF_TUNNEL_TOKEN" setsid ./cloudflared tunnel \
+              --no-autoupdate --logfile cf.log --loglevel info run >cf-stdout.log 2>&1 &
+            # 等连接注册（最多 60 秒）
+            for _ in $(seq 1 30); do
+              grep -qiE 'Registered tunnel connection' cf.log cf-stdout.log && break
+              sleep 2
+            done
+            if ! grep -qiE 'Registered tunnel connection' cf.log cf-stdout.log; then
+              echo "::error::命名隧道未连接成功，跳过交互选包"
+              echo "----- cf.log -----"; tail -n 40 cf.log || true
+              echo "----- cf-stdout.log -----"; tail -n 40 cf-stdout.log || true
+              pkill -9 -x cloudflared 2>/dev/null || true
+              pkill -9 -x ttyd 2>/dev/null || true
+              exit 1
+            fi
+          else
+            echo "ℹ️ 未配置命名隧道 secrets，使用 Quick Tunnel（受 Cloudflare 429 影响）"
+            for attempt in 1 2 3 4 5; do
+              : > cf.log
+              : > cf-stdout.log
+              setsid ./cloudflared tunnel --url "http://127.0.0.1:${TTYD_PORT}" \
+                --logfile cf.log --loglevel info --no-autoupdate >cf-stdout.log 2>&1 &
+
+              # 7️⃣ 轮询两路日志提取公网 URL（每次最多 60 秒），命中 provisioning 错误则提前重试
+              for _ in $(seq 1 30); do
+                # api.trycloudflare.com 是申请端点，不是隧道地址，必须排除
+                URL="$(grep -hoE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' cf.log cf-stdout.log \
+                       | grep -v '^https://api\.trycloudflare\.com$' | head -n1 || true)"
+                [ -n "$URL" ] && break
+                if grep -qiE 'provisioning failed|failed to request quick Tunnel|failed to unmarshal quick Tunnel' \
+                     cf-stdout.log cf.log; then
+                  break
+                fi
+                sleep 2
+              done
+              [ -n "$URL" ] && break
+              pkill -9 -x cloudflared 2>/dev/null || true
+              if grep -q 'status 429' cf-stdout.log cf.log 2>/dev/null; then
+                echo "::warning::检测到 Cloudflare 429 限流（Retry-After 可能长达数十分钟）"
+              fi
+              if [ "$attempt" -lt 5 ]; then
+                # 指数退避 + 随机抖动，避免和同 runner 上其他任务同步重试
+                delay=$(( 5 * 2 ** (attempt - 1) + RANDOM % 5 ))
+                echo "::warning::第 ${attempt}/5 次快速隧道申请失败，${delay} 秒后重试"
+                sleep "$delay"
+              fi
+            done
+          fi
           if [ -z "$URL" ]; then
             echo "::error::未获取到 cloudflared 隧道地址，跳过交互选包"
-            tail -n 20 cf.log || true
+            echo "----- cf.log -----"
+            tail -n 40 cf.log || true
+            echo "----- cf-stdout.log（provisioning 错误通常只在这里）-----"
+            tail -n 40 cf-stdout.log || true
+            echo "💡 建议：在仓库 Secrets 配置 CF_TUNNEL_TOKEN + MENUCONFIG_HOST，改用命名隧道绕开 Quick Tunnel 429"
+            pkill -9 -x cloudflared 2>/dev/null || true
+            pkill -9 -x ttyd 2>/dev/null || true
             exit 1
           fi
 
@@ -417,6 +493,18 @@ jobs:
           # 生成 Release 标签（时间 + run id，避免并发重复）
           echo "release_tag=$(date +"%Y.%m.%d-%H%M%S")-${{ github.run_id }}" >> "$GITHUB_OUTPUT"
 
+      - name: 准备 Release 配置文件 (Prepare .config for Release)
+        # 注意：上面"Upload .config"传的是 Actions artifact，不会出现在 Release 里；
+        # 这里额外复制一份非隐藏文件名，作为本次实际用于编译的配置附到 Release。
+        run: |
+          set -euo pipefail
+          if [ -f openWRT/.config ]; then
+            cp -f openWRT/.config openwrt.config
+            echo "✅ 已准备 Release 附件 openwrt.config（$(wc -l < openwrt.config) 行）"
+          else
+            echo "::warning::openWRT/.config 不存在，Release 将不包含配置文件"
+          fi
+
       - name: 上传固件到 Release (Upload firmware to Release)
         uses: softprops/action-gh-release@v2
         with:
@@ -427,6 +515,7 @@ jobs:
           fail_on_unmatched_files: false
           body: |
             openWRT 固件构建产物（.itb / .bin / .img.gz / .qcow2 等）
+            - 配置文件：openwrt.config（本次实际用于编译的 .config）
             - 仓库：${{ inputs.owner }}/${{ inputs.repo }}
             - 分支：${{ inputs.branch }}
             - 运行记录：${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -439,5 +528,6 @@ jobs:
             openWRT/bin/targets/**/*.qcow2
             openWRT/bin/targets/**/sha256sums
             openWRT/bin/targets/**/*.buildinfo
+            openwrt.config
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
